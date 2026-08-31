@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 from shutil import copyfile
 
+import yaml
 from rich.console import Console
 
 from actionscope.models import ScanResult, UnpinnedActionFinding
@@ -21,6 +22,24 @@ from actionscope.parsers.workflow import (
 from actionscope.reporters.terminal import render_scan_result
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "workflows"
+
+
+def _collect_uses_values(value: object) -> list[str]:
+    """Collect every uses value from a parsed workflow or action document."""
+    if isinstance(value, dict):
+        collected: list[str] = []
+        for key, child in value.items():
+            if key == "uses" and isinstance(child, str):
+                collected.append(child)
+            else:
+                collected.extend(_collect_uses_values(child))
+        return collected
+    if isinstance(value, list):
+        collected = []
+        for child in value:
+            collected.extend(_collect_uses_values(child))
+        return collected
+    return []
 
 
 def make_repo(tmp_path: Path, *fixture_names: str) -> Path:
@@ -66,6 +85,23 @@ def test_find_workflow_files_returns_empty_list_without_github_dir(
     tmp_path: Path,
 ) -> None:
     assert find_workflow_files(str(tmp_path)) == []
+
+
+def test_repository_automation_pins_external_actions_to_full_shas() -> None:
+    repo_root = Path(__file__).parents[1]
+    automation_files = [
+        repo_root / "action.yml",
+        *sorted((repo_root / ".github" / "workflows").glob("*.y*ml")),
+    ]
+    unpinned: list[str] = []
+
+    for path in automation_files:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for uses_ref in _collect_uses_values(data):
+            if not is_pinned_to_sha(uses_ref):
+                unpinned.append(f"{path.relative_to(repo_root)}: {uses_ref}")
+
+    assert unpinned == []
 
 
 def test_parse_workflow_file_returns_none_for_invalid_yaml(
@@ -292,6 +328,17 @@ def test_is_pinned_to_sha_returns_true_for_local_action() -> None:
     assert is_pinned_to_sha("./.github/actions/setup")
 
 
+def test_is_pinned_to_sha_returns_false_for_docker_tag() -> None:
+    assert is_pinned_to_sha("docker://alpine:3.20") is False
+
+
+def test_is_pinned_to_sha_returns_true_for_docker_digest() -> None:
+    assert is_pinned_to_sha(
+        "docker://ghcr.io/example/action@sha256:"
+        "c8a99f8a2c5d3e7f1a4b6c9d2e5f8a1b4c7d0e3f6a9b2c5d8e1f4a7b0c3d6e9f"
+    )
+
+
 def test_classify_action_ref_returns_tag_for_version_tag() -> None:
     assert classify_action_ref("actions/checkout@v4") == "tag"
 
@@ -323,6 +370,20 @@ def test_classify_action_ref_returns_sha_for_full_sha() -> None:
 
 def test_classify_action_ref_returns_local_for_relative_path() -> None:
     assert classify_action_ref("./action") == "local"
+
+
+def test_classify_action_ref_returns_tag_for_docker_image_tag() -> None:
+    assert classify_action_ref("docker://alpine:3.20") == "tag"
+
+
+def test_classify_action_ref_returns_sha_for_docker_image_digest() -> None:
+    assert (
+        classify_action_ref(
+            "docker://ghcr.io/example/action@sha256:"
+            "c8a99f8a2c5d3e7f1a4b6c9d2e5f8a1b4c7d0e3f6a9b2c5d8e1f4a7b0c3d6e9f"
+        )
+        == "sha"
+    )
 
 
 def test_find_unpinned_action_uses_returns_empty_for_sha_pinned_workflow() -> None:
@@ -378,6 +439,31 @@ def test_find_unpinned_action_uses_marks_short_sha() -> None:
     findings = find_unpinned_action_uses(workflow_data, "deploy.yml")
 
     assert findings[0]["pin_type"] == "short_sha"
+
+
+def test_find_unpinned_action_uses_flags_docker_tag_but_skips_digest() -> None:
+    workflow_data = {
+        "jobs": {
+            "build": {
+                "steps": [
+                    {"name": "Tagged", "uses": "docker://alpine:3.20"},
+                    {
+                        "name": "Digested",
+                        "uses": (
+                            "docker://ghcr.io/example/action@sha256:"
+                            "c8a99f8a2c5d3e7f1a4b6c9d2e5f8a1b4c7d0e3f6a9b2c5d8e1f4a7b0c3d6e9f"
+                        ),
+                    },
+                ]
+            }
+        }
+    }
+
+    findings = find_unpinned_action_uses(workflow_data, "build.yml")
+
+    assert len(findings) == 1
+    assert findings[0]["uses"] == "docker://alpine:3.20"
+    assert findings[0]["pin_type"] == "tag"
 
 
 def test_unpinned_action_finding_pin_type_short_sha() -> None:
@@ -466,7 +552,7 @@ runs:
     assert "Local action ./.github/actions/configure-aws" in sources[0].step_name
 
 
-def test_external_reusable_workflow_is_reported_as_uninspectable() -> None:
+def test_composite_extractor_ignores_reusable_workflow_jobs() -> None:
     workflow_data = {
         "jobs": {
             "deploy": {
@@ -482,57 +568,7 @@ def test_external_reusable_workflow_is_reported_as_uninspectable() -> None:
     )
 
     assert sources == []
-    assert len(errors) == 1
-    assert "cannot inspect external targets" in errors[0]
-
-
-def test_local_reusable_workflow_is_inspected(tmp_path: Path) -> None:
-    workflow_dir = tmp_path / ".github" / "workflows"
-    workflow_dir.mkdir(parents=True)
-    caller = workflow_dir / "caller.yml"
-    reusable = workflow_dir / "deploy.yml"
-    caller.write_text(
-        """
-name: Caller
-on: push
-jobs:
-  deploy:
-    uses: ./.github/workflows/deploy.yml
-""",
-        encoding="utf-8",
-    )
-    reusable.write_text(
-        """
-name: Reusable Deploy
-on: workflow_call
-permissions:
-  id-token: write
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::123456789012:role/reusable-role
-""",
-        encoding="utf-8",
-    )
-
-    workflow_data = parse_workflow_file(str(caller))
-    assert workflow_data is not None
-
-    sources, errors = extract_delegated_credential_sources(
-        workflow_data,
-        str(caller),
-        str(tmp_path),
-    )
-
     assert errors == []
-    assert len(sources) == 1
-    assert sources[0].workflow_file == str(caller)
-    assert sources[0].job_name == "deploy"
-    assert sources[0].role_arn == "arn:aws:iam::123456789012:role/reusable-role"
-    assert "Reusable workflow ./.github/workflows/deploy.yml" in sources[0].step_name
 
 
 def test_scan_workflows_includes_local_composite_wrapper(tmp_path: Path) -> None:

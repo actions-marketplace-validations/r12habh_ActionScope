@@ -6,17 +6,26 @@ import sys
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from actionscope.analyzers.ai_agent_injection import scan_for_ai_agent_injection
 from actionscope.analyzers.artifact_poisoning import scan_for_artifact_poisoning
+from actionscope.analyzers.compromised_actions import scan_for_compromised_actions
+from actionscope.analyzers.exposure_paths import build_exposure_paths
+from actionscope.analyzers.github_environments import scan_environment_usage
 from actionscope.analyzers.oidc_trust import scan_oidc_trust_policies
 from actionscope.analyzers.privesc_detector import detect_privesc_paths
 from actionscope.analyzers.script_injection import scan_workflows_for_injection
+from actionscope.coverage import build_coverage_gaps
+from actionscope.findings import build_finding_records
 from actionscope.models import (
     AiAgentInjectionFinding,
     ArtifactPoisoningFinding,
     AwsCredentialSource,
+    CompromisedActionFinding,
+    CoverageGap,
+    EnvironmentFinding,
+    ExposurePath,
     GitHubTokenPermission,
     OidcTrustFinding,
     PolicyFinding,
@@ -27,6 +36,10 @@ from actionscope.models import (
     WorkflowCredentialBinding,
     get_unmatched_findings,
 )
+
+if TYPE_CHECKING:
+    from actionscope.analyzers.reusable_workflows import ReusableWorkflowScan
+    from actionscope.config import ActionScopeConfig
 
 
 @dataclass(frozen=True)
@@ -141,6 +154,9 @@ def compute_overall_risk(
     script_injection_findings: list[ScriptInjectionFinding] | None = None,
     artifact_poisoning_findings: list[ArtifactPoisoningFinding] | None = None,
     ai_agent_injection_findings: list[AiAgentInjectionFinding] | None = None,
+    compromised_action_findings: list[CompromisedActionFinding] | None = None,
+    environment_findings: list[EnvironmentFinding] | None = None,
+    exposure_paths: list[ExposurePath] | None = None,
 ) -> RiskLevel:
     """Compute the highest risk across bindings, token perms, and policies."""
     binding_risks = [
@@ -163,6 +179,9 @@ def compute_overall_risk(
             script_injection_findings or [],
             artifact_poisoning_findings or [],
             ai_agent_injection_findings or [],
+            compromised_action_findings or [],
+            environment_findings or [],
+            exposure_paths or [],
         )
         for finding in findings
     ]
@@ -180,6 +199,9 @@ def build_scan_result(
     policy_findings: list[PolicyFinding],
     unpinned_actions: list[UnpinnedActionFinding] | list[str] | None = None,
     errors: list[str] | None = None,
+    reusable_scan: ReusableWorkflowScan | None = None,
+    offline: bool = False,
+    config: ActionScopeConfig | None = None,
 ) -> ScanResult:
     """Build the final correlated scan result."""
     if errors is None:
@@ -197,8 +219,21 @@ def build_scan_result(
         if isinstance(finding, UnpinnedActionFinding)
     ]
 
+    hard_block_findings = []
     for finding in policy_findings:
+        if config is not None:
+            from actionscope.config import apply_action_overrides
+
+            hard_block_findings.extend(apply_action_overrides(finding, config))
         finding.privesc_paths = detect_privesc_paths(finding, finding.source_file)
+        if config is not None:
+            from actionscope.config import (
+                add_custom_privesc_paths,
+                recompute_policy_risk,
+            )
+
+            add_custom_privesc_paths(finding, config)
+            recompute_policy_risk(finding)
 
     oidc_trust_findings, oidc_errors = _safe_scan_oidc(repo_path)
     script_injection_findings, script_errors = _safe_scan_script_injection(repo_path)
@@ -210,9 +245,52 @@ def build_scan_result(
         credential_sources,
         github_token_perms,
     )
-    errors.extend(oidc_errors + script_errors + artifact_errors + ai_errors)
+    if offline:
+        compromised_action_findings, compromised_errors = (
+            _safe_scan_compromised_actions(repo_path, offline=True)
+        )
+    else:
+        compromised_action_findings, compromised_errors = (
+            _safe_scan_compromised_actions(repo_path)
+        )
+    environment_findings, environment_errors = _safe_scan_environments(
+        repo_path,
+        credential_sources,
+        oidc_trust_findings,
+        deploy_job_patterns=(config.deploy_job_patterns if config else ()),
+        non_deploy_job_patterns=(
+            config.non_deploy_job_patterns if config else ()
+        ),
+    )
+    if reusable_scan is not None:
+        script_injection_findings.extend(
+            reusable_scan.script_injection_findings
+        )
+        artifact_poisoning_findings.extend(
+            reusable_scan.artifact_poisoning_findings
+        )
+        ai_agent_injection_findings.extend(
+            reusable_scan.ai_agent_injection_findings
+        )
+        compromised_action_findings.extend(
+            reusable_scan.compromised_action_findings
+        )
+        environment_findings.extend(reusable_scan.environment_findings)
+    errors.extend(
+        oidc_errors
+        + script_errors
+        + artifact_errors
+        + ai_errors
+        + compromised_errors
+        + environment_errors
+    )
 
     bindings = build_bindings(credential_sources, policy_findings, repo_path)
+    exposure_paths = build_exposure_paths(
+        bindings,
+        normalized_unpinned,
+        compromised_action_findings,
+    )
     unmatched_findings = get_unmatched_findings(bindings, policy_findings)
     overall_risk = compute_overall_risk(
         bindings,
@@ -222,6 +300,9 @@ def build_scan_result(
         script_injection_findings,
         artifact_poisoning_findings,
         ai_agent_injection_findings,
+        compromised_action_findings,
+        environment_findings,
+        exposure_paths,
     )
     workflow_count = len(
         {source.workflow_file for source in credential_sources}
@@ -230,6 +311,17 @@ def build_scan_result(
         | {finding.workflow_file for finding in script_injection_findings}
         | {finding.workflow_file for finding in artifact_poisoning_findings}
         | {finding.workflow_file for finding in ai_agent_injection_findings}
+        | {finding.workflow_file for finding in compromised_action_findings}
+        | {finding.workflow_file for finding in environment_findings}
+        | {
+            reference.caller_workflow
+            for reference in (reusable_scan.references if reusable_scan else [])
+        }
+        | {
+            reference.target_workflow
+            for reference in (reusable_scan.references if reusable_scan else [])
+            if reference.status == "inspected"
+        }
     )
 
     result = ScanResult(
@@ -238,15 +330,66 @@ def build_scan_result(
         credential_sources=credential_sources,
         github_token_permissions=github_token_perms,
         unpinned_actions=normalized_unpinned,
+        reusable_workflows=(
+            list(reusable_scan.references) if reusable_scan is not None else []
+        ),
         oidc_trust_findings=oidc_trust_findings,
         script_injection_findings=script_injection_findings,
         artifact_poisoning_findings=artifact_poisoning_findings,
         ai_agent_injection_findings=ai_agent_injection_findings,
+        compromised_action_findings=compromised_action_findings,
+        environment_findings=environment_findings,
         policy_findings=policy_findings,
         bindings=bindings,
+        exposure_paths=exposure_paths,
+        hard_block_findings=hard_block_findings,
         errors=errors,
     )
     result.overall_risk = overall_risk
+    return finalize_scan_metadata(result, config=config)
+
+
+def finalize_scan_metadata(
+    result: ScanResult,
+    config: ActionScopeConfig | None = None,
+) -> ScanResult:
+    """Build coverage and normalized findings without aborting the scan."""
+    if config is not None:
+        from actionscope.config import apply_severity_overrides_to_findings
+
+        apply_severity_overrides_to_findings(result, config)
+    try:
+        result.coverage_gaps = build_coverage_gaps(result)
+    except Exception as exc:
+        message = f"Could not describe scan coverage: {exc}"
+        result.errors.append(message)
+        result.coverage_gaps = [
+            CoverageGap(
+                gap_type="coverage_normalization_error",
+                description=message,
+            )
+        ]
+
+    try:
+        result.finding_records = build_finding_records(result)
+    except Exception as exc:
+        message = f"Could not normalize findings: {exc}"
+        result.errors.append(message)
+        result.finding_records = []
+        result.coverage_gaps.append(
+            CoverageGap(
+                gap_type="finding_normalization_error",
+                description=message,
+            )
+        )
+
+    result.coverage_status = (
+        "partial" if result.coverage_gaps or result.errors else "complete"
+    )
+    if config is not None:
+        from actionscope.config import apply_result_configuration
+
+        apply_result_configuration(result, config)
     return result
 
 
@@ -347,6 +490,37 @@ def _safe_scan_ai_agent_injection(
         )
     except Exception as exc:
         return [], [_scan_error("AI agent injection scan", exc)]
+
+
+def _safe_scan_compromised_actions(
+    repo_path: str,
+    *,
+    offline: bool = False,
+) -> tuple[list[CompromisedActionFinding], list[str]]:
+    try:
+        return scan_for_compromised_actions(repo_path, offline=offline)
+    except Exception as exc:
+        return [], [_scan_error("compromised actions scan", exc)]
+
+
+def _safe_scan_environments(
+    repo_path: str,
+    credential_sources: list[AwsCredentialSource],
+    oidc_trust_findings: list[OidcTrustFinding],
+    *,
+    deploy_job_patterns: tuple[str, ...] = (),
+    non_deploy_job_patterns: tuple[str, ...] = (),
+) -> tuple[list[EnvironmentFinding], list[str]]:
+    try:
+        return scan_environment_usage(
+            repo_path,
+            credential_sources,
+            oidc_trust_findings,
+            deploy_job_patterns=deploy_job_patterns,
+            non_deploy_job_patterns=non_deploy_job_patterns,
+        )
+    except Exception as exc:
+        return [], [_scan_error("GitHub Environments scan", exc)]
 
 
 def _scan_error(scan_name: str, exc: Exception) -> str:

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from actionscope.gating import GateDecision
+    from actionscope.state import ScanDelta
 
 
 class RiskLevel(Enum):
@@ -42,6 +46,43 @@ class RiskLevel(Enum):
 
     def __ge__(self, other: object) -> bool:
         if not isinstance(other, RiskLevel):
+            return NotImplemented
+        return self.value >= other.value
+
+
+class FindingConfidence(Enum):
+    """Detection confidence, independent from finding severity."""
+
+    LOW = 1
+    MEDIUM = 2
+    HIGH = 3
+
+    @classmethod
+    def _missing_(cls, value: object) -> "FindingConfidence | None":
+        if isinstance(value, str):
+            normalized = value.lower()
+            for member in cls:
+                if member.name.lower() == normalized:
+                    return member
+        return None
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, FindingConfidence):
+            return NotImplemented
+        return self.value < other.value
+
+    def __le__(self, other: object) -> bool:
+        if not isinstance(other, FindingConfidence):
+            return NotImplemented
+        return self.value <= other.value
+
+    def __gt__(self, other: object) -> bool:
+        if not isinstance(other, FindingConfidence):
+            return NotImplemented
+        return self.value > other.value
+
+    def __ge__(self, other: object) -> bool:
+        if not isinstance(other, FindingConfidence):
             return NotImplemented
         return self.value >= other.value
 
@@ -100,6 +141,24 @@ class UnpinnedActionFinding:
     step_name: str
     uses: str
     pin_type: str
+
+
+@dataclass
+class ReusableWorkflowReference:
+    """A job-level call from one workflow to a reusable workflow."""
+
+    caller_workflow: str
+    caller_job: str
+    uses: str
+    target_workflow: str
+    repository: Optional[str]
+    ref: Optional[str]
+    pin_type: str
+    is_local: bool
+    status: str
+    depth: int
+    error: Optional[str] = None
+    root_workflow: Optional[str] = None
 
 
 @dataclass
@@ -166,6 +225,38 @@ class AiAgentInjectionFinding:
 
 
 @dataclass
+class CompromisedActionFinding:
+    """A workflow step that uses a known-compromised GitHub Action."""
+
+    workflow_file: str
+    job_name: str
+    step_name: str
+    uses_ref: str
+    action_name: str
+    ref: str
+    is_sha_pinned: bool
+    compromise_date: str
+    advisory_url: str
+    description: str
+    risk_level: RiskLevel
+
+
+@dataclass
+class EnvironmentFinding:
+    """GitHub Environment hardening opportunity for an AWS deploy job."""
+
+    workflow_file: str
+    job_name: str
+    environment_name: Optional[str]
+    has_aws_credentials: bool
+    role_arn: Optional[str]
+    finding_type: str
+    risk_level: RiskLevel
+    description: str
+    recommendation: str
+
+
+@dataclass
 class PolicyFinding:
     """IAM policy analysis results from a supported policy source."""
 
@@ -196,6 +287,71 @@ class WorkflowCredentialBinding:
 
 
 @dataclass
+class ExposurePath:
+    """A risky workflow dependency connected to AWS credentials in one job."""
+
+    workflow_file: str
+    job_name: str
+    action_kind: str
+    action_ref: str
+    action_step: str
+    credential_step: str
+    role_arn: Optional[str]
+    auth_type: str
+    policy_source: str
+    policy_source_file: Optional[str]
+    match_confidence: str
+    reachable_actions: list[str] = field(default_factory=list)
+    has_privilege_escalation: bool = False
+    risk_level: RiskLevel = RiskLevel.HIGH
+
+
+@dataclass(frozen=True)
+class FindingRecord:
+    """Normalized finding metadata used for exact deltas and CI gating."""
+
+    fingerprint: str
+    rule_id: str
+    risk_level: RiskLevel
+    confidence: FindingConfidence
+    title: str
+    workflow_file: Optional[str] = None
+    job_name: Optional[str] = None
+    gate_eligible: bool = True
+
+
+@dataclass(frozen=True)
+class CoverageGap:
+    """A condition that prevents ActionScope from claiming complete coverage."""
+
+    gap_type: str
+    description: str
+    workflow_file: Optional[str] = None
+    job_name: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class AppliedSuppression:
+    """A configured rule suppression and the findings it affected."""
+
+    rule_id: str
+    reason: str
+    expires: str
+    finding_count: int
+
+
+@dataclass(frozen=True)
+class HardBlockFinding:
+    """An IAM action matched by a repository policy hard block."""
+
+    action: str
+    resource: str
+    source_file: str
+    role_arn: Optional[str] = None
+    role_name: Optional[str] = None
+
+
+@dataclass
 class ScanResult:
     """Aggregate result for a single ActionScope scan."""
 
@@ -206,6 +362,9 @@ class ScanResult:
         default_factory=list
     )
     unpinned_actions: list[UnpinnedActionFinding] = field(default_factory=list)
+    reusable_workflows: list[ReusableWorkflowReference] = field(
+        default_factory=list
+    )
     oidc_trust_findings: list[OidcTrustFinding] = field(default_factory=list)
     script_injection_findings: list[ScriptInjectionFinding] = field(
         default_factory=list
@@ -216,8 +375,25 @@ class ScanResult:
     ai_agent_injection_findings: list[AiAgentInjectionFinding] = field(
         default_factory=list
     )
+    compromised_action_findings: list[CompromisedActionFinding] = field(
+        default_factory=list
+    )
+    environment_findings: list[EnvironmentFinding] = field(default_factory=list)
+    pin_suggestions: list = field(default_factory=list)
     policy_findings: list[PolicyFinding] = field(default_factory=list)
     bindings: list[WorkflowCredentialBinding] = field(default_factory=list)
+    exposure_paths: list[ExposurePath] = field(default_factory=list)
+    finding_records: list[FindingRecord] = field(default_factory=list)
+    coverage_status: str = "complete"
+    coverage_gaps: list[CoverageGap] = field(default_factory=list)
+    config_applied: bool = False
+    config_path: Optional[str] = None
+    config_warnings: list[str] = field(default_factory=list)
+    severity_overrides: dict[str, str] = field(default_factory=dict)
+    applied_suppressions: list[AppliedSuppression] = field(default_factory=list)
+    hard_block_findings: list[HardBlockFinding] = field(default_factory=list)
+    gate: "GateDecision | None" = None
+    delta: "ScanDelta | None" = None
     overall_risk: RiskLevel = RiskLevel.INFO
     errors: list[str] = field(default_factory=list)
 
@@ -238,6 +414,9 @@ class ScanResult:
                 self.script_injection_findings,
                 self.artifact_poisoning_findings,
                 self.ai_agent_injection_findings,
+                self.compromised_action_findings,
+                self.environment_findings,
+                self.exposure_paths,
             )
             for finding in findings
         ]
@@ -248,10 +427,18 @@ class ScanResult:
 
     def has_critical_findings(self) -> bool:
         """Return True when any finding reaches critical severity."""
-        return bool(self.findings_by_risk(RiskLevel.CRITICAL))
+        return self.finding_count_by_risk(RiskLevel.CRITICAL) > 0
+
+    def finding_count_by_risk(self, level: RiskLevel) -> int:
+        """Count effective findings at a risk level after configuration."""
+        if self.config_applied:
+            return sum(
+                finding.risk_level == level for finding in self.finding_records
+            )
+        return len(self.findings_by_risk(level))
 
     def findings_by_risk(self, level: RiskLevel) -> list:
-        """Return policy and GitHub token findings matching a risk level."""
+        """Return detector findings matching a risk level."""
         findings: list[object] = []
         seen_policy_ids: set[int] = set()
 
@@ -280,6 +467,9 @@ class ScanResult:
             self.script_injection_findings,
             self.artifact_poisoning_findings,
             self.ai_agent_injection_findings,
+            self.compromised_action_findings,
+            self.environment_findings,
+            self.exposure_paths,
         ):
             findings.extend(
                 finding

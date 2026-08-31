@@ -7,6 +7,7 @@ from typing import Optional
 
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -15,9 +16,13 @@ from actionscope.models import (
     AiAgentInjectionFinding,
     ArtifactPoisoningFinding,
     AwsCredentialSource,
+    CompromisedActionFinding,
+    EnvironmentFinding,
+    ExposurePath,
     GitHubTokenPermission,
     OidcTrustFinding,
     PolicyFinding,
+    ReusableWorkflowReference,
     RiskLevel,
     ScanResult,
     ScriptInjectionFinding,
@@ -116,7 +121,16 @@ def _iam_action_risk_counts(
     return counts
 
 
-def render_scan_result(result: ScanResult, console: Optional[Console] = None) -> None:
+def _finding_risk_counts(result: ScanResult) -> dict[RiskLevel, int]:
+    """Count reportable findings by risk across every detector."""
+    return {level: result.finding_count_by_risk(level) for level in RiskLevel}
+
+
+def render_scan_result(
+    result: ScanResult,
+    console: Optional[Console] = None,
+    delta: object | None = None,
+) -> None:
     """
     Render the complete ScanResult to the terminal.
 
@@ -133,7 +147,7 @@ def render_scan_result(result: ScanResult, console: Optional[Console] = None) ->
     Do not raise — catch all rendering errors.
     """
     try:
-        _render_scan_result_impl(result, console)
+        _render_scan_result_impl(result, console, delta=delta)
     except Exception as exc:
         render_error(f"Could not render ActionScope report: {exc}", console)
 
@@ -141,8 +155,13 @@ def render_scan_result(result: ScanResult, console: Optional[Console] = None) ->
 def _render_scan_result_impl(
     result: ScanResult,
     console: Optional[Console] = None,
+    delta: object | None = None,
 ) -> None:
     c = console if console is not None else Console()
+    delta_lines = _delta_header_lines(delta)
+    gate_lines = _gate_header_lines(result.gate)
+    coverage_style = "yellow" if result.coverage_status == "partial" else "green"
+    risk_label = "Effective Risk" if result.config_applied else "Observed Risk"
 
     header_body = Text.assemble(
         ("ActionScope — Blast Radius Report\n", "bold"),
@@ -153,10 +172,17 @@ def _render_scan_result_impl(
             "",
         ),
         (
-            "Overall Risk: "
-            f"{RISK_ICONS[result.overall_risk]} {result.overall_risk.name}",
+            f"{risk_label}: "
+            f"{RISK_ICONS[result.overall_risk]} {result.overall_risk.name}\n",
             RISK_COLORS[result.overall_risk],
         ),
+        (
+            f"Coverage: {result.coverage_status.upper()} "
+            f"({len(result.coverage_gaps)} unresolved item(s))",
+            coverage_style,
+        ),
+        *delta_lines,
+        *gate_lines,
     )
     c.print()
     c.print(
@@ -168,21 +194,28 @@ def _render_scan_result_impl(
     )
     c.print()
 
+    _render_configuration_section(c, result)
+    _render_compromised_actions_section(c, result.compromised_action_findings)
+    _render_reusable_workflows_section(c, result.reusable_workflows)
+    _render_exposure_paths_section(c, result.exposure_paths)
+
     for binding in result.bindings:
         _render_binding(c, binding)
 
     _render_oidc_trust_section(c, result.oidc_trust_findings)
+    _render_environment_section(c, result.environment_findings)
     _render_script_injection_section(c, result.script_injection_findings)
     _render_artifact_poisoning_section(c, result.artifact_poisoning_findings)
     _render_ai_agent_section(c, result.ai_agent_injection_findings)
     _render_unpinned_actions_section(c, result.unpinned_actions)
+    _render_pin_suggestions_section(c, result.pin_suggestions)
 
     _render_github_token_section(c, result)
 
     unmatched = get_unmatched_findings(result.bindings, result.policy_findings)
     _render_unmatched_policies(c, unmatched)
 
-    _render_summary_panel(c, result)
+    _render_summary_panel(c, result, delta=delta)
 
     if result.overall_risk in (RiskLevel.HIGH, RiskLevel.CRITICAL):
         c.print()
@@ -196,6 +229,46 @@ def _render_scan_result_impl(
         c.print("[yellow]⚠️  Warnings:[/]")
         for err in result.errors:
             c.print(f"  [dim]- {err}[/]")
+
+
+def _render_configuration_section(c: Console, result: ScanResult) -> None:
+    if not result.config_applied:
+        return
+
+    lines = Text.assemble(
+        ("Repository Risk Policy\n", "bold"),
+        (f"Config: {result.config_path or '.actionscope.yml'}", ""),
+    )
+    if result.severity_overrides:
+        overrides = ", ".join(
+            f"{rule_id}={risk}"
+            for rule_id, risk in result.severity_overrides.items()
+        )
+        lines.append(f"\nSeverity overrides: {overrides}")
+    if result.applied_suppressions:
+        lines.append(
+            "\nSuppressed from CI gates and SARIF; retained below for audit:",
+            style="yellow",
+        )
+        for suppression in result.applied_suppressions:
+            lines.append(
+                f"\n  {suppression.rule_id} until {suppression.expires}: "
+                f"{suppression.reason} "
+                f"({suppression.finding_count} finding(s))"
+            )
+    if result.hard_block_findings:
+        actions = ", ".join(
+            sorted({finding.action for finding in result.hard_block_findings})
+        )
+        lines.append(
+            f"\nHard block matched: {actions}",
+            style="bold red",
+        )
+    for warning in result.config_warnings:
+        lines.append(f"\nWarning: {warning}", style="yellow")
+
+    c.print(Panel(lines, box=box.ROUNDED, padding=(0, 2)))
+    c.print()
 
 
 def _render_binding(c: Console, binding: WorkflowCredentialBinding) -> None:
@@ -234,15 +307,37 @@ def _render_binding(c: Console, binding: WorkflowCredentialBinding) -> None:
 
     if binding.policy_source == "not_found" and src.role_arn:
         c.print()
+        c.print("[bold yellow]Coverage: INCOMPLETE — AWS risk is unknown[/]")
         c.print(
             f"[dim]ℹ️  Policy not found in repo for role: {src.role_arn}[/]"
         )
+        c.print()
+        c.print(Text("    ActionScope looked for IAM policies in:", style="dim"))
+        c.print(Text("    • *.tf files (Terraform)", style="dim"))
+        c.print(Text("    • **/iam/*.json (JSON policy files)", style="dim"))
+        c.print(Text("    • **/policies/*.json", style="dim"))
+        c.print()
         c.print(
-            "[dim]💡  Run with --aws-verify to fetch live policies from AWS[/]"
+            Text(
+                "    If policies live in a separate infrastructure repo, try:",
+                style="dim",
+            )
+        )
+        c.print(Text("    actionscope scan /path/to/infra-repo", style="dim"))
+        c.print()
+        c.print(Text("    To fetch live policies from AWS:", style="dim"))
+        c.print(Text("    actionscope scan . --aws-verify", style="dim"))
+        c.print(
+            Text(
+                "    Requires read-only IAM access such as iam:GetRole "
+                "and iam:ListAttachedRolePolicies",
+                style="dim",
+            )
         )
 
     if binding.policy_source == "dynamic_reference" and src.role_arn:
         c.print()
+        c.print("[bold yellow]Coverage: INCOMPLETE — AWS risk is unknown[/]")
         c.print(
             f"[dim]ℹ️  Role ARN is a dynamic reference: {src.role_arn}[/]"
         )
@@ -250,7 +345,93 @@ def _render_binding(c: Console, binding: WorkflowCredentialBinding) -> None:
             "[dim]💡  Provide Terraform or policy JSON in repo for static analysis[/]"
         )
 
+    if binding.policy_source == "no_role":
+        c.print()
+        c.print("[bold yellow]Coverage: INCOMPLETE — AWS risk is unknown[/]")
+        c.print(
+            "[dim]ℹ️  AWS credentials are configured without a statically "
+            "resolvable IAM role.[/]"
+        )
+        c.print(
+            "[dim]💡  Use OIDC role assumption or --aws-verify with an "
+            "identifiable role to inspect effective permissions.[/]"
+        )
+
     c.print()
+
+
+def _render_exposure_paths_section(
+    c: Console,
+    paths: list[ExposurePath],
+) -> None:
+    if not paths:
+        return
+
+    c.print()
+    c.rule(
+        f"[bold]Correlated Exposure Paths ({len(paths)} found)[/]",
+        style="red",
+    )
+    c.print()
+    for path in paths[:10]:
+        source_label = (
+            "known-compromised action"
+            if path.action_kind == "known_compromised"
+            else "mutable action"
+        )
+        c.print(
+            Text.assemble(
+                (f"{RISK_ICONS[path.risk_level]} ", ""),
+                (path.risk_level.name, RISK_COLORS[path.risk_level]),
+                (f": {source_label} → AWS credentials", "bold"),
+            )
+        )
+        c.print(
+            Text.assemble(
+                ("   Workflow: ", "bold"),
+                (_workflow_basename(path.workflow_file), ""),
+                (" → ", "dim"),
+                (path.job_name, ""),
+            )
+        )
+        c.print(Text.assemble(("   Action: ", "bold"), (path.action_ref, "")))
+        credential = path.role_arn or f"{path.auth_type} credentials"
+        c.print(
+            Text.assemble(
+                ("   Credential: ", "bold"),
+                (credential, ""),
+            )
+        )
+        confidence = (
+            f", {path.match_confidence} confidence"
+            if path.match_confidence not in {"", "none"}
+            else ""
+        )
+        c.print(
+            Text.assemble(
+                ("   Policy context: ", "bold"),
+                (f"{path.policy_source}{confidence}", "dim"),
+            )
+        )
+        if path.reachable_actions:
+            c.print(
+                Text.assemble(
+                    ("   Reachable IAM: ", "bold"),
+                    (", ".join(path.reachable_actions), ""),
+                )
+            )
+        else:
+            c.print(
+                "   [bold]Reachable IAM:[/] unknown — policy was not "
+                "available to this scan"
+            )
+        if path.has_privilege_escalation:
+            c.print("   [bold red]Privilege-escalation path is reachable[/]")
+        c.print()
+
+    remaining = len(paths) - 10
+    if remaining > 0:
+        c.print(f"[dim]... and {remaining} more exposure path(s)[/]")
 
 
 def _render_actions_table(c: Console, finding: PolicyFinding) -> None:
@@ -309,6 +490,88 @@ def _render_github_token_section(c: Console, result: ScanResult) -> None:
         )
 
 
+def _render_compromised_actions_section(
+    c: Console,
+    findings: list[CompromisedActionFinding],
+) -> None:
+    if not findings:
+        return
+
+    c.print()
+    c.rule(
+        f"[bold red]⛔ KNOWN COMPROMISED ACTIONS ({len(findings)} found)[/]",
+        style="red",
+    )
+    c.print()
+    for finding in findings:
+        wf = _workflow_basename(finding.workflow_file)
+        c.print(f"[bold red]⛔ {finding.risk_level.name}: {finding.uses_ref}[/]")
+        c.print(f"   Workflow: {wf} → {finding.job_name} → {finding.step_name}")
+        c.print(
+            f"   Status: Compromised {finding.compromise_date} — documented "
+            "supply-chain compromise"
+        )
+        c.print(
+            "   Impact: Mutable tags may run credential-stealing code in this job"
+        )
+        c.print("   Fix: Remove this action OR pin to a verified pre-compromise SHA")
+        c.print(f"   Advisory: {finding.advisory_url}")
+
+
+def _render_reusable_workflows_section(
+    c: Console,
+    references: list[ReusableWorkflowReference],
+) -> None:
+    if not references:
+        return
+
+    c.print()
+    c.rule(
+        f"[bold]Reusable Workflows ({len(references)} call(s))[/]",
+        style="dim",
+    )
+    c.print()
+    for reference in references[:20]:
+        caller = escape(_workflow_basename(reference.caller_workflow))
+        caller_job = escape(reference.caller_job)
+        uses = escape(reference.uses)
+        status_icon, status_style = {
+            "inspected": ("✓", "green"),
+            "cycle": ("↻", "dim"),
+            "no_token": ("⚠", "yellow"),
+        }.get(reference.status, ("⚠", "yellow"))
+        c.print(
+            f"[{status_style}]{status_icon}[/] [bold]{caller}[/] → "
+            f"{caller_job} → {uses}"
+        )
+        c.print(
+            f"   Status: {reference.status.replace('_', ' ')} | "
+            f"Pin: {reference.pin_type} | Depth: {reference.depth}"
+        )
+        if (
+            reference.root_workflow
+            and reference.root_workflow != reference.caller_workflow
+        ):
+            c.print(
+                "   Root caller: "
+                f"{escape(_workflow_basename(reference.root_workflow))}"
+            )
+        if reference.error:
+            c.print(f"   [dim]{escape(reference.error)}[/]")
+
+    remaining = len(references) - 20
+    if remaining > 0:
+        c.print(f"[dim]... and {remaining} more reusable workflow call(s)[/]")
+
+    if any(reference.status == "no_token" for reference in references):
+        c.print()
+        c.print(
+            "[dim]Use --github-token or set GITHUB_TOKEN to inspect external "
+            "reusable workflow contents. Reusable-workflow inspection makes "
+            "no network request without a token.[/]"
+        )
+
+
 def _render_oidc_trust_section(
     c: Console,
     findings: list[OidcTrustFinding],
@@ -331,6 +594,31 @@ def _render_oidc_trust_section(
         )
         c.print(f"   Condition: {finding.evidence}")
         c.print(f"   Risk: {finding.risk_level.name}")
+        c.print(f"   Fix: {finding.recommendation}")
+
+
+def _render_environment_section(
+    c: Console,
+    findings: list[EnvironmentFinding],
+) -> None:
+    if not findings:
+        return
+
+    c.print()
+    c.rule(f"[bold]GitHub Environment Issues ({len(findings)} found)[/]", style="dim")
+    c.print()
+    for finding in findings:
+        icon = RISK_ICONS[finding.risk_level]
+        wf = _workflow_basename(finding.workflow_file)
+        c.print(
+            f"{icon} [bold]{finding.risk_level.name}:[/] {wf} → "
+            f"{finding.job_name} — {finding.finding_type.replace('_', ' ')}"
+        )
+        if finding.role_arn:
+            c.print(f"   AWS Role: {finding.role_arn}")
+        if finding.environment_name:
+            c.print(f"   Environment: {finding.environment_name}")
+        c.print(f"   Risk: {finding.description}")
         c.print(f"   Fix: {finding.recommendation}")
 
 
@@ -454,6 +742,35 @@ def _render_unpinned_actions_section(
     )
 
 
+def _render_pin_suggestions_section(c: Console, suggestions: list) -> None:
+    if not suggestions:
+        return
+
+    c.print()
+    c.rule("[bold]Pin Suggestions (resolved via GitHub API)[/]", style="dim")
+    c.print()
+    for pin in suggestions:
+        original = _pin_value(pin, "original_ref")
+        pinned = _pin_value(pin, "pinned_ref")
+        error = _pin_value(pin, "error")
+        c.print(f"  {original}")
+        if error:
+            c.print(f"  [yellow]→ unresolved: {error}[/]")
+        else:
+            c.print(f"  [green]→ {pinned}[/]")
+        c.print()
+    c.print(
+        "[dim]SHA shown is current as of scan time. Verify with git ls-remote "
+        "before committing the replacement.[/]"
+    )
+
+
+def _pin_value(pin: object, key: str) -> object:
+    if isinstance(pin, dict):
+        return pin.get(key)
+    return getattr(pin, key, None)
+
+
 def _agent_permission_label(finding: AiAgentInjectionFinding) -> str:
     if finding.has_write_permissions:
         return "write permissions"
@@ -492,12 +809,16 @@ def _unmatched_summary(finding: PolicyFinding) -> str:
     return "policy analyzed"
 
 
-def _render_summary_panel(c: Console, result: ScanResult) -> None:
+def _render_summary_panel(
+    c: Console,
+    result: ScanResult,
+    delta: object | None = None,
+) -> None:
     policies_analyzed = len(result.policy_findings)
     policies_not_found = sum(
         1 for b in result.bindings if b.policy_source == "not_found"
     )
-    counts = _iam_action_risk_counts(result.policy_findings)
+    counts = _finding_risk_counts(result)
 
     risk_line = (
         f"Critical: {counts[RiskLevel.CRITICAL]} | "
@@ -517,10 +838,25 @@ def _render_summary_panel(c: Console, result: ScanResult) -> None:
     summary_lines = Text.assemble(
         ("Summary\n", "bold"),
         (f"Workflows scanned: {result.workflow_count}\n", ""),
+        (f"Reusable workflow calls: {len(result.reusable_workflows)}\n", ""),
+        (f"Correlated exposure paths: {len(result.exposure_paths)}\n", ""),
         (f"AWS credential sources: {len(result.credential_sources)}\n", ""),
         (f"Policies analyzed: {policies_analyzed}\n", ""),
         (f"Policies not found: {policies_not_found}\n", ""),
+        (
+            f"Coverage: {result.coverage_status.upper()} "
+            f"({len(result.coverage_gaps)} unresolved item(s))\n",
+            "yellow" if result.coverage_status == "partial" else "green",
+        ),
         (f"OIDC trust issues: {len(result.oidc_trust_findings)}\n", ""),
+        (
+            f"Known-compromised actions: "
+            f"{len(result.compromised_action_findings)}\n",
+            "",
+        ),
+        (f"Environment issues: {len(result.environment_findings)}\n", ""),
+        (f"Configured suppressions: {len(result.applied_suppressions)}\n", ""),
+        (f"Hard-block matches: {len(result.hard_block_findings)}\n", ""),
         (
             f"Workflow injection risks: {workflow_injection_count}\n",
             "",
@@ -528,9 +864,60 @@ def _render_summary_panel(c: Console, result: ScanResult) -> None:
         ("\n", ""),
         (risk_line, ""),
     )
+    if result.compromised_action_findings:
+        summary_lines.append(
+            "\n⛔ IMMEDIATE ACTION REQUIRED: "
+            f"{len(result.compromised_action_findings)} workflow(s) use "
+            "known-compromised actions.",
+            style="bold red",
+        )
+    if delta is not None and getattr(delta, "new_compromised_actions", []):
+        summary_lines.append(
+            "\n⛔ NEW: "
+            f"{len(getattr(delta, 'new_compromised_actions', []))} "
+            "newly-known-compromised action(s) detected since last scan.",
+            style="bold red",
+        )
 
     c.print()
     c.print(Panel(summary_lines, box=box.ROUNDED, padding=(0, 2)))
+
+
+def _gate_header_lines(gate: object | None) -> tuple:
+    if gate is None:
+        return (("\n", ""), ("Gate: REPORT ONLY", "dim"))
+    status = str(getattr(gate, "status", "report_only")).upper().replace("_", " ")
+    style = {
+        "FAILED": "bold red",
+        "PASSED": "green",
+        "NOT EVALUATED": "yellow",
+        "REPORT ONLY": "dim",
+    }.get(status, "")
+    return (("\n", ""), (f"Gate: {status}", style))
+
+
+def _delta_header_lines(delta: object | None) -> tuple:
+    if delta is None:
+        return tuple()
+    if not getattr(delta, "risk_changed", False):
+        return tuple()
+    def _risk_label(value: object) -> str:
+        if hasattr(value, "name"):
+            return value.name
+        return str(value).upper()
+
+    previous = _risk_label(getattr(delta, "previous_overall_risk", "unknown"))
+    current = _risk_label(getattr(delta, "current_overall_risk", "unknown"))
+    if getattr(delta, "risk_increased", False):
+        direction = "⬆️  (risk increased)"
+        style = "bold red"
+    elif getattr(delta, "risk_decreased", False):
+        direction = "⬇️  (risk decreased — good)"
+        style = "green"
+    else:
+        direction = ""
+        style = ""
+    return (("\n", ""), (f"Risk Change: {previous} → {current} {direction}", style))
 
 
 def render_no_aws_found(console: Optional[Console] = None) -> None:
@@ -577,6 +964,20 @@ def render_from_dict(data: dict, console: Optional[Console] = None) -> None:
         risk = str(data.get("overall_risk", "info")).lower()
         risk_label = risk.upper()
         summary = data.get("summary", {})
+        coverage_status = str(data.get("coverage_status", "complete")).upper()
+        gaps = data.get("coverage_gaps", [])
+        gap_count = len(gaps) if isinstance(gaps, list) else 0
+        gate = data.get("gate")
+        gate_status = (
+            str(gate.get("status", "report_only")).upper().replace("_", " ")
+            if isinstance(gate, dict)
+            else "REPORT ONLY"
+        )
+        configuration = data.get("configuration")
+        config_applied = bool(
+            isinstance(configuration, dict) and configuration.get("applied")
+        )
+        observed_label = "Effective Risk" if config_applied else "Observed Risk"
         body = Text.assemble(
             ("ActionScope — Blast Radius Report\n", "bold"),
             (f"Path: {data.get('scan_path', '(unknown)')}\n", ""),
@@ -585,9 +986,129 @@ def render_from_dict(data: dict, console: Optional[Console] = None) -> None:
                 f"Credential Sources: {summary.get('credential_sources', 0)}\n",
                 "",
             ),
-            (f"Overall Risk: {risk_label}", ""),
+            (f"{observed_label}: {risk_label}\n", ""),
+            (f"Coverage: {coverage_status} ({gap_count} unresolved item(s))\n", ""),
+            (f"Gate: {gate_status}", ""),
         )
         c.print(Panel(body, box=box.ROUNDED, padding=(0, 2)))
+
+        if config_applied and isinstance(configuration, dict):
+            c.print()
+            policy_path = str(configuration.get("path") or ".actionscope.yml")
+            c.print(
+                Text.assemble(
+                    ("Repository Risk Policy: ", "bold"),
+                    policy_path,
+                )
+            )
+            overrides = configuration.get("severity_overrides", {})
+            if isinstance(overrides, dict) and overrides:
+                rendered_overrides = ", ".join(
+                    f"{rule_id}={risk}"
+                    for rule_id, risk in sorted(overrides.items())
+                )
+                c.print(Text(f"  Severity overrides: {rendered_overrides}"))
+            for suppression in data.get("applied_suppressions", []):
+                if not isinstance(suppression, dict):
+                    continue
+                c.print(Text(
+                    f"  {suppression.get('rule_id')} until "
+                    f"{suppression.get('expires')}: "
+                    f"{suppression.get('reason')} "
+                    f"({suppression.get('finding_count', 0)} finding(s))"
+                ))
+            hard_blocks = data.get("hard_block_findings", [])
+            if hard_blocks:
+                actions = ", ".join(
+                    str(item.get("action", ""))
+                    for item in hard_blocks
+                    if isinstance(item, dict)
+                )
+                c.print(f"[bold red]  Hard block matched: {escape(actions)}[/]")
+            warnings = configuration.get("warnings", [])
+            if isinstance(warnings, list):
+                for warning in warnings:
+                    c.print(Text(f"  Warning: {warning}", style="yellow"))
+
+        reusable = data.get("reusable_workflows", [])
+        if reusable:
+            c.print()
+            c.rule(
+                f"[bold]Reusable Workflows ({len(reusable)} call(s))[/]"
+            )
+            for reference in reusable[:20]:
+                caller = escape(
+                    _workflow_basename(
+                        str(reference.get("caller_workflow", ""))
+                    )
+                )
+                caller_job = escape(str(reference.get("caller_job", "")))
+                uses = escape(str(reference.get("uses", "")))
+                c.print(
+                    f"{caller} → {caller_job} → {uses}"
+                )
+                c.print(
+                    f"   Status: {reference.get('status', 'unknown')} | "
+                    f"Pin: {reference.get('pin_type', 'unknown')}"
+                )
+                root_workflow = str(reference.get("root_workflow") or "")
+                caller_workflow = str(reference.get("caller_workflow") or "")
+                if root_workflow and root_workflow != caller_workflow:
+                    c.print(
+                        "   Root caller: "
+                        f"{escape(_workflow_basename(root_workflow))}"
+                    )
+                if reference.get("error"):
+                    c.print(f"   {escape(str(reference.get('error')))}")
+
+        exposure_paths = data.get("exposure_paths", [])
+        if exposure_paths:
+            c.print()
+            c.rule(
+                f"[bold]Correlated Exposure Paths "
+                f"({len(exposure_paths)} found)[/]",
+                style="red",
+            )
+            for path in exposure_paths[:10]:
+                risk = str(path.get("risk_level", "high")).upper()
+                workflow = escape(
+                    _workflow_basename(str(path.get("workflow_file", "")))
+                )
+                job = escape(str(path.get("job_name", "")))
+                action_ref = escape(str(path.get("action_ref", "")))
+                role = escape(
+                    str(path.get("role_arn") or path.get("auth_type", "unknown"))
+                )
+                c.print(f"[bold]{risk}: action → AWS credentials[/]")
+                c.print(f"   Workflow: {workflow} → {job}")
+                c.print(f"   Action: {action_ref}")
+                c.print(f"   Credential: {role}")
+                policy_source = escape(str(path.get("policy_source", "unknown")))
+                confidence = escape(str(path.get("match_confidence", "none")))
+                c.print(
+                    f"   Policy context: {policy_source} "
+                    f"(match confidence: {confidence})"
+                )
+                reachable = path.get("reachable_actions") or []
+                if reachable:
+                    actions = ", ".join(escape(str(item)) for item in reachable)
+                    c.print(f"   Reachable IAM: {actions}")
+                else:
+                    c.print("   Reachable IAM: unknown")
+
+        compromised = data.get("compromised_action_findings", [])
+        if compromised:
+            c.print()
+            c.rule(
+                f"[bold red]⛔ KNOWN COMPROMISED ACTIONS "
+                f"({len(compromised)} found)[/]"
+            )
+            for finding in compromised:
+                c.print(
+                    f"⛔ {finding.get('risk_level', 'critical').upper()}: "
+                    f"{finding.get('uses_ref', '')}"
+                )
+                c.print(f"   Advisory: {finding.get('advisory_url', '')}")
 
         findings = data.get("findings", [])
         for finding in findings:
@@ -603,6 +1124,10 @@ def render_from_dict(data: dict, console: Optional[Console] = None) -> None:
                 c.print(
                     f"[bold]Match Confidence:[/] "
                     f"{finding.get('match_confidence')}"
+                )
+            if finding.get("risk_status") == "unknown":
+                c.print(
+                    "[bold yellow]Coverage: INCOMPLETE — AWS risk is unknown[/]"
                 )
             actions = finding.get("actions", [])
             if actions:
@@ -632,8 +1157,19 @@ def render_from_dict(data: dict, console: Optional[Console] = None) -> None:
                     f"   {finding.get('uses', '')} "
                     f"({finding.get('pin_type', '')} — not SHA-pinned)"
                 )
+        pin_suggestions = data.get("pin_suggestions", [])
+        if pin_suggestions:
+            c.print()
+            c.rule("[bold]Pin Suggestions (resolved via GitHub API)[/]")
+            for pin in pin_suggestions:
+                c.print(f"  {pin.get('original_ref', '')}")
+                if pin.get("error"):
+                    c.print(f"  → unresolved: {pin.get('error')}")
+                else:
+                    c.print(f"  → {pin.get('pinned_ref', '')}")
         for key, title in (
             ("oidc_trust_findings", "OIDC Trust Policy Issues"),
+            ("environment_findings", "GitHub Environment Issues"),
             ("script_injection_findings", "Script Injection Risks"),
             ("artifact_poisoning_findings", "Artifact Poisoning Risks"),
             ("ai_agent_injection_findings", "AI Agent Prompt Injection Surfaces"),
