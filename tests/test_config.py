@@ -10,6 +10,7 @@ import pytest
 from click.testing import CliRunner
 from rich.console import Console
 
+from actionscope.analyzers.risk_engine import build_bindings
 from actionscope.cli import main
 from actionscope.config import (
     MAX_CONFIG_BYTES,
@@ -28,6 +29,7 @@ from actionscope.config import (
 from actionscope.findings import build_finding_records
 from actionscope.gating import evaluate_gate
 from actionscope.models import (
+    AwsCredentialSource,
     CoverageGap,
     FindingConfidence,
     FindingRecord,
@@ -316,6 +318,84 @@ def test_hard_block_does_not_match_disjoint_wildcard_grant() -> None:
     assert finding.actions[0].risk_level is RiskLevel.HIGH
 
 
+def test_hard_block_does_not_match_not_action_exclusion() -> None:
+    finding = PolicyFinding(
+        source_file="iam.json",
+        source_type="json_policy",
+        role_arn=None,
+        actions=[
+            IamAction(
+                action="*",
+                access_level="All",
+                risk_level=RiskLevel.CRITICAL,
+                description="All non-IAM actions",
+                resource="*",
+                excluded_actions=["iam:*"],
+            )
+        ],
+    )
+    config = ActionScopeConfig(
+        source_path=".actionscope.yml",
+        hard_blocks=("iam:passrole",),
+    )
+
+    hard_blocks = apply_action_overrides(finding, config)
+
+    assert hard_blocks == []
+    assert finding.actions[0].risk_level is RiskLevel.CRITICAL
+
+
+def test_partial_not_action_exclusions_keep_wildcard_hard_blocks() -> None:
+    broad = PolicyFinding(
+        source_file="iam.json",
+        source_type="json_policy",
+        role_arn=None,
+        actions=[
+            IamAction(
+                action="*",
+                access_level="All",
+                risk_level=RiskLevel.CRITICAL,
+                description="All actions except PassRole",
+                resource="*",
+                excluded_actions=["iam:PassRole"],
+            )
+        ],
+    )
+    create_actions = PolicyFinding(
+        source_file="iam.json",
+        source_type="json_policy",
+        role_arn=None,
+        actions=[
+            IamAction(
+                action="iam:Create*",
+                access_level="Permissions management",
+                risk_level=RiskLevel.CRITICAL,
+                description="Create actions except CreateUser",
+                resource="*",
+                excluded_actions=["iam:CreateUser"],
+            )
+        ],
+    )
+
+    broad_blocks = apply_action_overrides(
+        broad,
+        ActionScopeConfig(
+            source_path=".actionscope.yml",
+            hard_blocks=("iam:*",),
+        ),
+    )
+    create_blocks = apply_action_overrides(
+        create_actions,
+        ActionScopeConfig(
+            source_path=".actionscope.yml",
+            hard_blocks=("iam:Create*",),
+        ),
+    )
+
+    assert len(broad_blocks) == 1
+    assert len(create_blocks) == 1
+
+
 def test_custom_privesc_path_is_added_when_all_actions_match() -> None:
     finding = PolicyFinding(
         source_file="iam.json",
@@ -395,6 +475,74 @@ def test_noop_config_preserves_low_github_token_risk() -> None:
     assert result.finding_records[0].risk_level is RiskLevel.LOW
     assert result.finding_count_by_risk(RiskLevel.LOW) == 1
     assert result.findings_by_risk(RiskLevel.LOW) == [permission]
+
+
+def test_configuration_ignores_report_only_record_for_overall_risk() -> None:
+    result = ScanResult(
+        finding_records=[
+            FindingRecord(
+                fingerprint="unmatched-policy",
+                rule_id="AS001",
+                risk_level=RiskLevel.CRITICAL,
+                confidence=FindingConfidence.LOW,
+                title="Unmatched policy",
+                gate_eligible=False,
+            )
+        ]
+    )
+
+    apply_result_configuration(
+        result,
+        ActionScopeConfig(source_path=".actionscope.yml"),
+    )
+
+    assert result.overall_risk is RiskLevel.INFO
+    assert result.finding_count_by_risk(RiskLevel.CRITICAL) == 0
+    assert result.finding_records[0].gate_eligible is False
+
+
+def test_as001_override_recomputes_aggregated_binding_risk() -> None:
+    source = AwsCredentialSource(
+        workflow_file=".github/workflows/deploy.yml",
+        job_name="deploy",
+        step_name="Configure AWS credentials",
+        role_arn="arn:aws:iam::123456789012:role/deploy-role",
+        uses_access_keys=False,
+        uses_oidc=True,
+        aws_region="us-east-1",
+    )
+    findings = [
+        PolicyFinding(
+            source_file=f"policy-{index}.tf",
+            source_type="terraform",
+            role_arn=None,
+            role_name="deploy-role",
+            actions=[_action(action, RiskLevel.CRITICAL)],
+            overall_risk=RiskLevel.CRITICAL,
+            metadata={
+                "terraform_address": f"aws_iam_role_policy.policy_{index}",
+                "terraform_role_reference": "aws_iam_role.deploy.name",
+            },
+        )
+        for index, action in enumerate(
+            ("s3:DeleteBucket", "ec2:TerminateInstances"),
+            start=1,
+        )
+    ]
+    bindings = build_bindings([source], findings, ".")
+    result = ScanResult(policy_findings=findings, bindings=bindings)
+    config = ActionScopeConfig(
+        source_path=".actionscope.yml",
+        severity_overrides={"AS001": RiskLevel.INFO},
+    )
+
+    apply_severity_overrides_to_findings(result, config)
+
+    aggregate = bindings[0].policy_finding
+    assert aggregate is not None
+    assert aggregate.overall_risk is RiskLevel.INFO
+    result.finding_records = build_finding_records(result)
+    assert result.finding_records == []
 
 
 def test_result_configuration_suppresses_rule_and_overrides_severity() -> None:

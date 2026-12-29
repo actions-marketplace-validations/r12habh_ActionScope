@@ -92,12 +92,15 @@ nav:
   - Detectors:
       - Compromised Actions: compromised-actions.md
       - OIDC Trust Policy: oidc-trust.md
+      - GitHub Environments: github-environments.md
       - Script Injection: script-injection.md
       - AI Agent Prompt Injection: ai-agent-prompt-injection.md
       - Reusable Workflows: reusable-workflows.md
       - Correlated Exposure Paths: exposure-paths.md
       - SARIF and Code Scanning: sarif.md
   - Compromised Actions Database: compromised-actions-database.md
+  - Research:
+      - Corpus Scans: corpus.md
   - Operations:
       - AWS Verification Permissions: aws-verify-permissions.md
       - Release Runbook: release-runbook.md

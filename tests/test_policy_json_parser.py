@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from actionscope.analyzers.privesc_detector import detect_privesc_paths
 from actionscope.models import RiskLevel
 from actionscope.parsers.policy_json import (
     extract_actions_from_policy,
@@ -243,6 +244,103 @@ def test_malformed_allow_statement_is_skipped_with_warning(capsys) -> None:
 
     assert finding.overall_risk is RiskLevel.INFO
     assert "missing Action or Resource" in capsys.readouterr().err
+
+
+def test_not_action_and_not_resource_are_conservative() -> None:
+    finding = extract_actions_from_policy(
+        {
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "NotAction": "iam:DeleteUser",
+                    "Resource": "*",
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": "s3:PutObject",
+                    "NotResource": "arn:aws:s3:::audit/*",
+                },
+            ]
+        },
+        "broad.json",
+    )
+
+    assert finding.has_star_action
+    assert finding.has_star_resource
+    assert finding.has_privilege_escalation
+    assert finding.overall_risk is RiskLevel.CRITICAL
+
+
+def test_not_action_exclusion_prevents_impossible_iam_escalation() -> None:
+    finding = extract_actions_from_policy(
+        {
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "NotAction": "iam:*",
+                    "Resource": "*",
+                }
+            ]
+        },
+        "broad.json",
+    )
+
+    assert finding.actions[0].action == "*"
+    assert finding.actions[0].excluded_actions == ["iam:*"]
+    assert finding.has_privilege_escalation is False
+    assert detect_privesc_paths(finding, finding.source_file) == []
+
+
+def test_not_action_summary_uses_all_supported_escalation_paths() -> None:
+    finding = extract_actions_from_policy(
+        {
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "NotAction": [
+                        "iam:PassRole",
+                        "iam:AttachRolePolicy",
+                        "iam:CreatePolicyVersion",
+                        "iam:CreateLoginProfile",
+                        "iam:AddUserToGroup",
+                        "iam:UpdateLoginProfile",
+                        "iam:SetDefaultPolicyVersion",
+                    ],
+                    "Resource": "*",
+                }
+            ]
+        },
+        "broad.json",
+    )
+
+    assert finding.has_privilege_escalation is True
+    assert "create_access_key" in {path.path_id for path in finding.privesc_paths}
+
+
+def test_not_action_or_not_resource_wildcard_allow_statement_is_noop() -> None:
+    finding = extract_actions_from_policy(
+        {
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "NotAction": "*",
+                    "Resource": "*",
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": "iam:PassRole",
+                    "NotResource": ["*"],
+                },
+            ]
+        },
+        "noop.json",
+    )
+
+    assert finding.actions == []
+    assert finding.overall_risk is RiskLevel.INFO
+    assert finding.has_star_action is False
+    assert finding.has_star_resource is False
+    assert finding.has_privilege_escalation is False
 
 
 def test_scan_policy_files_does_not_cap_common_dir_policies(tmp_path: Path) -> None:

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import sys
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
 from actionscope.analyzers.iam_risk import classify_action, get_overall_risk
+from actionscope.analyzers.privesc_detector import detect_privesc_paths
 from actionscope.models import IamAction, PolicyFinding, RiskLevel
 
 DEFAULT_MAX_OTHER_JSON_FILES = 800
@@ -120,15 +122,34 @@ def extract_actions_from_policy(
         if str(statement.get("Effect", "")).lower() != "allow":
             continue
 
-        if "Action" not in statement or "Resource" not in statement:
+        has_action = "Action" in statement or "NotAction" in statement
+        has_resource = "Resource" in statement or "NotResource" in statement
+        if not has_action or not has_resource:
             _warn(
                 f"Skipping statement {index} in {source_file}: "
                 "missing Action or Resource"
             )
             continue
 
-        statement_actions = _string_list(statement.get("Action"))
-        resources = _string_list(statement.get("Resource"))
+        if "NotAction" in statement and "*" in _string_list(
+            statement.get("NotAction")
+        ):
+            continue
+        if "NotResource" in statement and "*" in _string_list(
+            statement.get("NotResource")
+        ):
+            continue
+
+        statement_actions = (
+            _string_list(statement.get("Action"))
+            if "Action" in statement
+            else ["*"]
+        )
+        resources = (
+            _string_list(statement.get("Resource"))
+            if "Resource" in statement
+            else ["*"]
+        )
         if not statement_actions or not resources:
             _warn(
                 f"Skipping statement {index} in {source_file}: "
@@ -141,6 +162,13 @@ def extract_actions_from_policy(
             classify_action(action, resource=resource)
             for action in statement_actions
         ]
+        excluded_actions = (
+            _string_list(statement.get("NotAction"))
+            if "NotAction" in statement
+            else []
+        )
+        for action in classified_actions:
+            action.excluded_actions = excluded_actions
         actions.extend(classified_actions)
 
         normalized_actions = {action.action.lower() for action in classified_actions}
@@ -156,12 +184,16 @@ def extract_actions_from_policy(
             has_star_resource = True
 
         if statement_has_star_resource and (
-            ("iam:passrole" in normalized_actions)
+            (
+                "*" in normalized_actions
+                and _includes_privilege_escalation_action(excluded_actions)
+            )
+            or ("iam:passrole" in normalized_actions)
             or bool(PRIVILEGE_ESCALATION_ACTIONS & normalized_actions)
         ):
             has_privilege_escalation = True
 
-    return PolicyFinding(
+    finding = PolicyFinding(
         source_file=source_file,
         source_type="json_policy",
         role_arn=None,
@@ -171,6 +203,20 @@ def extract_actions_from_policy(
         has_passrole=has_passrole,
         has_privilege_escalation=has_privilege_escalation,
         overall_risk=get_overall_risk(actions),
+    )
+    finding.privesc_paths = detect_privesc_paths(finding, source_file)
+    finding.has_privilege_escalation = bool(finding.privesc_paths)
+    return finding
+
+
+def _includes_privilege_escalation_action(excluded_actions: list[str]) -> bool:
+    candidates = PRIVILEGE_ESCALATION_ACTIONS | {"iam:passrole"}
+    return any(
+        not any(
+            fnmatchcase(candidate, excluded.lower())
+            for excluded in excluded_actions
+        )
+        for candidate in candidates
     )
 
 
